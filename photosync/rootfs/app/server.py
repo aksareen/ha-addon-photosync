@@ -6,6 +6,7 @@ import time
 from flask import Flask, jsonify, render_template, request
 
 from detect import get_drives, safe_eject
+import sync as _sync
 from sync import (
     cancel_sync, pause_sync, resume_sync, run_sync, send_notification,
 )
@@ -216,6 +217,9 @@ def _start_sync_for_drive(drive_id):
     drive = _find_drive(drive_id)
     if not drive:
         return False
+    if not _sync._drive_mounted(drive["mount_path"]):
+        print(f"[photosync] '{drive_id}' is not a mounted drive — not syncing")
+        return False
 
     for folder_name in FOLDER_NAMES:
         os.makedirs(os.path.join(drive["mount_path"], folder_name), exist_ok=True)
@@ -382,6 +386,8 @@ def create_folder(drive_id):
     drive = _find_drive(drive_id)
     if not drive:
         return jsonify({"error": "Drive not found"}), 404
+    if not _sync._drive_mounted(drive["mount_path"]):
+        return jsonify({"error": "Drive is not mounted"}), 409
     try:
         created = []
         for folder_name in FOLDER_NAMES:

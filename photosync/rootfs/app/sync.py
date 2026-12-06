@@ -50,7 +50,25 @@ def _read_lines(stream, callback):
         pass
 
 
-def _verify_sync(remote_path, dest, exclude_patterns):
+def _drive_mounted(mount_path, expected_dev=None):
+    """True only if mount_path is a real mount point (a separate filesystem
+    from /media), and — when expected_dev is given — still the same device.
+
+    When a USB drive is unplugged, /media/<label> can remain as a plain
+    directory on Home Assistant's internal disk. Writing there would silently
+    fill the internal SSD, so every write path must pass this check first.
+    """
+    try:
+        if not os.path.ismount(mount_path):
+            return False
+        if expected_dev is not None and os.stat(mount_path).st_dev != expected_dev:
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _verify_sync(remote_path, dest, exclude_patterns, cwd=None):
     cmd = [
         "rclone", "check", f"koofr:{remote_path}/", dest + "/",
         "--one-way", "--size-only",
@@ -58,7 +76,8 @@ def _verify_sync(remote_path, dest, exclude_patterns):
     ]
     for pat in exclude_patterns:
         cmd.extend(["--exclude", pat])
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+                            cwd=cwd)
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or "unknown"
         raise RuntimeError(f"Post-sync verification failed: {detail}")
@@ -89,7 +108,25 @@ def run_sync(drive_label, mount_path, folder_name, remote_path, exclude_patterns
     "error", "files_transferred", "bytes_transferred", "errors"}``.
     """
     dest = os.path.join(mount_path, folder_name)
+
+    # Never write unless the USB drive is actually mounted. Otherwise
+    # /media/<label> is just a folder on the internal disk.
+    if not _drive_mounted(mount_path):
+        msg = (f"Drive not mounted at {mount_path} — refusing to sync so "
+               f"nothing is written to internal storage")
+        print(f"[photosync] {msg}")
+        if on_progress:
+            on_progress(f"[photosync] {msg}")
+        return _result_from({}, "failed", msg)
+    drive_dev = os.stat(mount_path).st_dev
+
     os.makedirs(dest, exist_ok=True)
+
+    # rclone runs with its working directory ON the drive and a relative
+    # destination. If the drive is pulled mid-sync, the relative path still
+    # resolves against the (now dead) drive and writes fail, instead of an
+    # absolute /media/<label>/... path silently landing on the internal disk.
+    rel_dest = "./" + folder_name
 
     def _cancelled():
         return cancel_event and cancel_event.is_set()
@@ -97,6 +134,7 @@ def run_sync(drive_label, mount_path, folder_name, remote_path, exclude_patterns
     proc = None
     last_stats = {}
     start_time = time.time()
+    drive_lost = False
     try:
         rc_port = _find_free_port()
         src = f"koofr:{remote_path}/"
@@ -111,9 +149,9 @@ def run_sync(drive_label, mount_path, folder_name, remote_path, exclude_patterns
             # Koofr is the source of truth; the drive is a plain downstream
             # mirror, so deletions/moves on Koofr propagate (files removed, no
             # stale duplicates). Recover by re-syncing from Koofr if needed.
-            cmd = ["rclone", "sync", src, dest + "/", *rc_args, "--size-only"]
+            cmd = ["rclone", "sync", src, rel_dest + "/", *rc_args, "--size-only"]
         else:
-            cmd = ["rclone", "copy", src, dest + "/", *rc_args]
+            cmd = ["rclone", "copy", src, rel_dest + "/", *rc_args]
 
         for pat in exclude_patterns:
             cmd.extend(["--exclude", pat])
@@ -123,7 +161,7 @@ def run_sync(drive_label, mount_path, folder_name, remote_path, exclude_patterns
 
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1,
+            text=True, bufsize=1, cwd=mount_path,
         )
         if on_start:
             on_start(proc.pid)
@@ -134,11 +172,17 @@ def run_sync(drive_label, mount_path, folder_name, remote_path, exclude_patterns
         reader.start()
 
         rc_ok = _wait_for_rc(rc_port, proc)
-        if rc_ok:
-            while proc.poll() is None:
-                if _cancelled():
-                    proc.terminate()
-                    break
+        # Watch the drive for the whole run (even if the RC API never came up)
+        # and stop rclone the moment the drive disappears.
+        while proc.poll() is None:
+            if _cancelled():
+                proc.terminate()
+                break
+            if not _drive_mounted(mount_path, drive_dev):
+                drive_lost = True
+                proc.terminate()
+                break
+            if rc_ok:
                 raw = _rc_call(rc_port, "core/stats")
                 if raw:
                     xferring = raw.get("transferring") or []
@@ -163,10 +207,18 @@ def run_sync(drive_label, mount_path, folder_name, remote_path, exclude_patterns
                     }
                     if on_stats:
                         on_stats(last_stats)
-                time.sleep(1)
+            time.sleep(1)
 
         proc.wait()
         reader.join(timeout=5)
+
+        if drive_lost:
+            msg = (f"Drive {drive_label} disconnected during sync — stopped "
+                   f"rclone so nothing is written to internal storage")
+            print(f"[photosync] {msg}")
+            if on_progress:
+                on_progress(f"[photosync] {msg}")
+            return _result_from(last_stats, "failed", msg)
 
         if _cancelled():
             if on_progress:
@@ -195,7 +247,7 @@ def run_sync(drive_label, mount_path, folder_name, remote_path, exclude_patterns
             })
 
         try:
-            _verify_sync(remote_path, dest, exclude_patterns)
+            _verify_sync(remote_path, rel_dest, exclude_patterns, cwd=mount_path)
         except Exception as e:
             return _result_from(last_stats, "failed", str(e))
         if on_progress:

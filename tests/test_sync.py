@@ -559,3 +559,105 @@ class TestReadLines:
         lines = ["line 1\n"]
         # Should not raise
         sync._read_lines(iter(lines), None)
+
+
+# ---------------------------------------------------------------------------
+# Internal-storage guard: never write when the USB drive isn't mounted
+# ---------------------------------------------------------------------------
+
+@pytest.mark.real_mount_check
+class TestDriveMountGuard:
+
+    def test_plain_folder_is_not_a_mounted_drive(self, tmp_path):
+        # A leftover /media/<label> folder on the internal disk.
+        assert sync._drive_mounted(str(tmp_path)) is False
+
+    def test_missing_path_is_not_mounted(self, tmp_path):
+        assert sync._drive_mounted(str(tmp_path / "gone")) is False
+
+    def test_real_mount_point_is_mounted(self):
+        assert sync._drive_mounted("/") is True
+
+    def test_device_change_counts_as_unmounted(self):
+        assert sync._drive_mounted("/", expected_dev=-1) is False
+
+    @mock.patch("sync.subprocess.Popen")
+    def test_run_sync_refuses_unmounted_drive(self, mock_popen, tmp_path):
+        result = sync.run_sync(
+            drive_label="USB1",
+            mount_path=str(tmp_path),
+            folder_name="PhotoSync",
+            remote_path="/Photos",
+            exclude_patterns=[],
+        )
+        assert result["status"] == "failed"
+        assert "not mounted" in result["error"]
+        mock_popen.assert_not_called()
+        # Nothing may be created on the internal disk.
+        assert not (tmp_path / "PhotoSync").exists()
+
+    @mock.patch("sync._verify_sync")
+    @mock.patch("sync._wait_for_rc", return_value=False)
+    @mock.patch("sync.subprocess.run")
+    @mock.patch("sync.subprocess.Popen")
+    @mock.patch("sync._find_free_port", return_value=9999)
+    @mock.patch("sync.os.makedirs")
+    @mock.patch("sync.time.sleep")
+    def test_drive_pulled_mid_sync_stops_rclone(
+        self, _sleep, _mk, _port, mock_popen, mock_run, _rc, mock_verify
+    ):
+        proc = mock.MagicMock()
+        proc.pid = 42
+        proc.poll.return_value = None  # still running
+        proc.returncode = -15
+        proc.stdout = iter([])
+        mock_popen.return_value = proc
+
+        # Mounted at start, gone on the first check during the run.
+        with mock.patch("sync._drive_mounted", side_effect=[True, False]), \
+             mock.patch("sync.os.stat", return_value=mock.MagicMock(st_dev=7)):
+            result = sync.run_sync(
+                drive_label="USB1",
+                mount_path="/media/USB1",
+                folder_name="PhotoSync",
+                remote_path="/Photos",
+                exclude_patterns=[],
+            )
+
+        proc.terminate.assert_called()
+        assert result["status"] == "failed"
+        assert "disconnected" in result["error"]
+        mock_verify.assert_not_called()
+
+    @mock.patch("sync._verify_sync")
+    @mock.patch("sync._wait_for_rc", return_value=False)
+    @mock.patch("sync.subprocess.run")
+    @mock.patch("sync.subprocess.Popen")
+    @mock.patch("sync._find_free_port", return_value=9999)
+    @mock.patch("sync.os.makedirs")
+    def test_rclone_runs_on_the_drive_with_relative_dest(
+        self, _mk, _port, mock_popen, mock_run, _rc, mock_verify
+    ):
+        proc = mock.MagicMock()
+        proc.pid = 42
+        proc.poll.return_value = 0
+        proc.returncode = 0
+        proc.stdout = iter([])
+        mock_popen.return_value = proc
+        mock_run.return_value = subprocess.CompletedProcess(args=[], returncode=0)
+
+        with mock.patch("sync._drive_mounted", return_value=True), \
+             mock.patch("sync.os.stat", return_value=mock.MagicMock(st_dev=7)):
+            sync.run_sync(
+                drive_label="USB1",
+                mount_path="/media/USB1",
+                folder_name="PhotoSync",
+                remote_path="/Photos",
+                exclude_patterns=[],
+            )
+
+        cmd = mock_popen.call_args[0][0]
+        assert mock_popen.call_args[1]["cwd"] == "/media/USB1"
+        assert "./PhotoSync/" in cmd
+        assert not any(a.startswith("/media") for a in cmd)
+        assert mock_verify.call_args[1]["cwd"] == "/media/USB1"
